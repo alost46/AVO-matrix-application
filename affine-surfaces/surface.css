@@ -145,3 +145,18 @@
 .picture-full>.surface-camera-panel>.avo-camera.recording [data-cam=start],
 .picture-full>.surface-camera-panel>.avo-camera.recording .cam-result{display:none!important;}
 @media(max-width:650px){.picture-full>.surface-camera-panel{max-height:42vh;padding:5px}.picture-full>.surface-camera-panel>.avo-camera{max-height:35vh}}
+
+/* Keep the parameter visible when the source picture is enlarged. */
+.picture-full #surface-current-time:not([hidden]) {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.surface-controls .surface-row.surface-bounds-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.surface-controls .surface-bounds-grid label {
+  min-width: 0;
+}

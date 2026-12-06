@@ -1,8 +1,8 @@
-/* AVO surfaces 01u. Progressively draw meshes in the EXISTING AVO Core Picture canvases.
+/* AVO surfaces 02a. Progressively draw meshes in the EXISTING AVO Core Picture canvases.
    No changes to the common core and no replacement of its navigation/gestures. */
 import * as THREE from 'three';
 import {AdaptiveGrids} from './grid-scale.js?v=01u';
-import {setupSurface,affine,display,visible,implicitEquationTexts,intersectionSlabs,solveIsolatedPoints,coordinateTimeEquations,parameterValues,timeImplicitAt} from './math.js?v=01u';
+import {setupSurface,affine,display,visible,implicitEquationTexts,intersectionSlabs,solveIsolatedPoints,coordinateTimeEquations,parameterValues,timeImplicitAt,samplingAxis} from './math.js?v=02a';
 const nextFrame=()=>new Promise(done=>requestAnimationFrame(done));
 const sleep=ms=>new Promise(done=>setTimeout(done,ms));
 export class SurfaceRenderer {
@@ -37,7 +37,7 @@ export class SurfaceRenderer {
    const redTube=new THREE.Mesh(new THREE.BufferGeometry(),new THREE.MeshBasicMaterial({color:0xe71724,depthTest:false,depthWrite:false,side:THREE.DoubleSide}));
    halo.renderOrder=13;redTube.renderOrder=14;
    group.add(face,wire,point,ink,marker,trail,halo,redTube,chosen);
-   const layer={id,view,group,surfaces,wires,dots,characteristic,markGeom,chosenGeom,trailGeom,face,ink,marker,halo,redTube,history:[]};
+   const layer={id,view,group,surfaces,wires,dots,characteristic,markGeom,chosenGeom,trailGeom,face,ink,point,marker,halo,redTube,history:[]};
    this.layers.push(layer);
    // SVG is a view-only overlay attached to the Picture canvas, not the
    // application screen. It records EXACT projected mathematical positions
@@ -140,7 +140,7 @@ export class SurfaceRenderer {
    const lines=this.pickRaycaster.intersectObject(layer.ink,false);
    if(lines.length)hit=lines[0].pointOnLine||lines[0].point;
    if(!hit){
-    const points=layer.markGeom.getAttribute('position');let best=null;
+    const points=(this.app.currentInputs().displayMode==='points'?layer.dots:layer.markGeom).getAttribute('position');let best=null;
     for(let i=0;i<(points?.count||0);i++){
      const v=new THREE.Vector3().fromBufferAttribute(points,i),p=v.clone().project(view.camera);
      const px=rect.left+(p.x+1)*rect.width/2,py=rect.top+(1-p.y)*rect.height/2;
@@ -182,11 +182,50 @@ export class SurfaceRenderer {
    if(hit){this.selectSourcePoint(hit,false);return;}
   }
  }
- async start(){this.lastError=null;const stamp=++this.generation,app=this.app,s=app.currentInputs(),A=app.matrixFactory.getNumericMatrix('A',{x:0,y:0,z:0,t:0});
+ pause(){
+  if(this.playback!=='playing')return;
+  this.pauseGate=new Promise(resolve=>{this.releasePause=resolve;});
+  this.updatePlayback('paused');
+ }
+ resume(){
+  if(this.playback!=='paused')return;
+  this.releaseGate();
+  this.updatePlayback('playing');
+ }
+ releaseGate(){
+  this.releasePause?.();
+  this.pauseGate=null;
+  this.releasePause=null;
+ }
+ updatePlayback(state){
+  this.playback=state;
+  this.onPlayback?.(state);
+ }
+ stop(){
+  if(this.app.currentInputs().shape==='time')return this.start({firstOnly:true});
+  this.generation++;
+  this.releaseGate();
+  this.clear();
+  this.chooseVisiblePoint();
+  for(const layer of this.layers)layer.view.render();
+  this.onProgress?.({resetTime:true});
+  this.updatePlayback('ready');
+ }
+ async start({firstOnly=false}={}){
+  this.lastError=null;
+  const stamp=++this.generation,app=this.app,s=app.currentInputs(),A=app.matrixFactory.getNumericMatrix('A',{x:0,y:0,z:0,t:0});
+  this.releaseGate();
+  this.updatePlayback(firstOnly?'ready':'playing');
+  this.onProgress?.({resetTime:true});
   this.clear();for(const layer of this.layers)layer.group.children[3].material.color.setHex(0xffffff);const positions=[[],[]],lines=[[],[]],faces=[[],[]];
   try{
+   const pointsOnly=s.displayMode==='points';
+   for(const layer of this.layers){
+    layer.point.material.size=pointsOnly?3:1.4;
+    layer.point.material.opacity=pointsOnly?1:.16;
+   }
    this.grids.apply(s,A);
-   if(s.shape==='time'){await this.drawParameterized(stamp,s,A);return;}
+   if(s.shape==='time'){await this.drawParameterized(stamp,s,A,firstOnly);return;}
    if(s.shape==='implicit'){
     const count=implicitEquationTexts(s.implicit).length;
     if(count===3){this.drawIsolatedPoints(stamp,s,A);return;}
@@ -196,12 +235,14 @@ export class SurfaceRenderer {
    const sparseOnly=!['explicit','implicit'].includes(s.shape);
    let expected=0,done=0,vertices=0;
    const plans=patches.map(p=>{
-    const nu=globalN??Math.max(2,Math.ceil((p.u1-p.u0)/s.dx)),nv=globalN??Math.max(2,Math.ceil((p.v1-p.v0)/s.dy));
+    const uAxis=samplingAxis(p.u0,p.u1,globalN,s.stepMode==='manual'?s.dx:undefined);
+    const vAxis=samplingAxis(p.v0,p.v1,globalN,s.stepMode==='manual'?s.dy:undefined);
+    const nu=uAxis.count,nv=vAxis.count;
     if(!Number.isFinite(nu)||!Number.isFinite(nv)||nu*nv>32000||nu>360||nv>360)throw Error('Grid exceeds 32,000 samples per patch; increase DX or DY');
-    expected+=nv+1;return {p,nu,nv};});
+    expected+=nv+1;return {p,nu,nv,uAxis,vAxis};});
    // Draw low-density, high-contrast characteristic curves independently of sampling accuracy.
    // All curves are computed on the original surface and then transformed by A*p+t.
-   if(!['explicit','implicit'].includes(s.shape)){
+   if(!pointsOnly&&!['explicit','implicit'].includes(s.shape)){
     const structural=[[],[]];
     const plotCurve=(patch,fixed,where,n=80)=>{
      let last=null;
@@ -243,12 +284,13 @@ export class SurfaceRenderer {
     for(let k=0;k<2;k++)this.fill(structural[k],this.layers[k],'characteristic');
    }
    const drawn=()=>{for(let k=0;k<2;k++){this.fill(faces[k],this.layers[k],'surfaces');this.fill(lines[k],this.layers[k],'wires');this.fill(positions[k],this.layers[k],'dots');}this.paintSelection();};
-   for(const {p,nu,nv} of plans){let previous=null;
+   for(const {p,nu,nv,uAxis,vAxis} of plans){let previous=null;
     for(let j=0;j<=nv;j++){
+     while(stamp===this.generation&&this.pauseGate)await this.pauseGate;
      if(stamp!==this.generation)return;
-     const v=p.v0+(p.v1-p.v0)*j/nv,row=[];
+     const v=vAxis.at(j),row=[];
      for(let i=0;i<=nu;i++){
-      const u=p.u0+(p.u1-p.u0)*i/nu;
+      const u=uAxis.at(i);
       const roots=p.eval(u,v).filter(visible);
       const pair=roots.map(pt=>{
        const q=affine(A,s.t,pt),w=[display(pt,s),display(q,s)];
@@ -256,13 +298,13 @@ export class SurfaceRenderer {
        return w;
       });
       row.push(pair);vertices+=pair.length;
-      if(!sparseOnly&&i>0&&j%Math.max(1,Math.ceil(nv/10))===0){const left=row[i-1];for(let branch=0;branch<Math.min(left.length,pair.length);branch++){
+      if(!pointsOnly&&!sparseOnly&&i>0&&j%Math.max(1,Math.ceil(nv/10))===0){const left=row[i-1];for(let branch=0;branch<Math.min(left.length,pair.length);branch++){
        for(let k=0;k<2;k++)this.pushLine(lines[k],left[branch][k],pair[branch][k]);
       }}
-      if(!sparseOnly&&previous&&i%Math.max(1,Math.ceil(nu/10))===0){const above=previous[i];for(let branch=0;branch<Math.min(above.length,pair.length);branch++){
+      if(!pointsOnly&&!sparseOnly&&previous&&i%Math.max(1,Math.ceil(nu/10))===0){const above=previous[i];for(let branch=0;branch<Math.min(above.length,pair.length);branch++){
        for(let k=0;k<2;k++)this.pushLine(lines[k],above[branch][k],pair[branch][k]);
       }}
-      if(previous&&i>0){const aa=previous[i-1],bb=previous[i],cc=row[i-1],dd=pair;
+      if(!pointsOnly&&previous&&i>0){const aa=previous[i-1],bb=previous[i],cc=row[i-1],dd=pair;
        // Match only consistent branch counts, so separate Z solutions never get sewn together.
        if(aa.length===bb.length&&bb.length===cc.length&&cc.length===dd.length){
         for(let branch=0;branch<dd.length;branch++)for(let k=0;k<2;k++){
@@ -281,6 +323,7 @@ export class SurfaceRenderer {
    if(stamp!==this.generation)return;
    drawn();this.chooseVisiblePoint();this.onProgress?.({done:expected,expected,vertices,finished:true});
   }catch(e){if(stamp===this.generation){this.lastError=e;console.error(e);this.onProgress?.({error:e.message});}}
+  finally{if(stamp===this.generation){this.releaseGate();this.updatePlayback('ready');}}
  } 
  // Pick a consistent material point from the current solution set. A
  // normalized position is used to follow shrinking/expanding intersections:
@@ -356,23 +399,27 @@ export class SurfaceRenderer {
  // The parameter t is scalar and is NEVER the affine shift vector s.t.
  // Coordinate equations trace a path; implicit equations animate snapshots at
  // increasing time. Preserve the 01i redraw and delay behaviour everywhere else.
- async drawParameterized(stamp,s,A){
-  const steps=parameterValues(s),total=steps.length,delay=Math.max(0,Math.min(2000,Number(s.delay)||0));
+ async drawParameterized(stamp,s,A,firstOnly){
+  const steps=firstOnly?[s.timeMin]:parameterValues(s),total=steps.length,delay=Math.max(0,Math.min(2000,Number(s.delay)||0));
   const track={initial:s.selectedActive&&Array.isArray(s.selectedPoint)?s.selectedPoint:null,
    direction:null,previous:[null,null],trails:[[],[]]};
+  const pointsOnly=s.displayMode==='points';
   if(s.timeMode==='coordinates'){
-   const equations=coordinateTimeEquations(s.timeEquations),curves=[[],[]];
+   const equations=coordinateTimeEquations(s.timeEquations),curves=[[],[]],dots=[[],[]];
    let previous=null;
    for(let i=0;i<total;i++){
+    while(stamp===this.generation&&this.pauseGate)await this.pauseGate;
     if(stamp!==this.generation)return;
     const time=steps[i],p=equations.evaluate(time),q=affine(A,s.t,p);
     const now=[display(p,s),display(q,s)];
-    if(previous)for(let k=0;k<2;k++)this.pushLine(curves[k],previous[k],now[k]);
+    if(pointsOnly){
+     for(let k=0;k<2;k++)if(visible(now[k]))dots[k].push(...now[k]);
+    }else if(previous)for(let k=0;k<2;k++)this.pushLine(curves[k],previous[k],now[k]);
     previous=now.map(v=>visible(v)?v:null);
-    this.drawTrack(p,s,A,track);
+    if(!pointsOnly)this.drawTrack(p,s,A,track);
     if(this.cameraStep||delay>0||i%10===0||i===total-1){
      for(let k=0;k<2;k++){
-      const layer=this.layers[k];this.fill(curves[k],layer,'characteristic');
+      const layer=this.layers[k];this.fill(curves[k],layer,'characteristic');this.fill(dots[k],layer,'dots');
       layer.group.children[3].material.color.setHex(k===0?0x1269ad:0x237e35);
       this.fill([],layer,'markGeom');
       // A parametric curve already defines the unique moving endpoint.
@@ -388,25 +435,31 @@ export class SurfaceRenderer {
   if(s.timeMode!=='implicit')throw Error('Unknown parameter mode / Неизвестный режим t');
   if(total>121)throw Error('Time-dependent implicit mode supports at most 120 intervals: increase Δt / Увеличьте шаг Δt (не более 120 интервалов)');
   for(let i=0;i<total;i++){
+   while(stamp===this.generation&&this.pauseGate)await this.pauseGate;
    if(stamp!==this.generation)return;
    const time=steps[i],snapshot={...s,shape:'implicit',implicit:timeImplicitAt(s.dynamicEquations,time)};
    const count=implicitEquationTexts(snapshot.implicit).length;
-   const meshes=[[],[]],curves=[[],[]],marks=[[],[]],candidates=[];
+   const meshes=[[],[]],curves=[[],[]],marks=[[],[]],dots=[[],[]],candidates=[];
    if(count===1){
     // One equation: current 3D surface at this t, sampled via the
     // established multiple-Z rule, with independent branches.
-    const patch=setupSurface(snapshot)[0],N=24;
+    const patch=setupSurface(snapshot)[0],manual=s.stepMode==='manual';
+    const xAxis=samplingAxis(patch.u0,patch.u1,24,manual?s.dx:undefined);
+    const yAxis=samplingAxis(patch.v0,patch.v1,24,manual?s.dy:undefined);
+    if(xAxis.count*yAxis.count>32000)throw Error('Grid too dense; increase ΔX or ΔY / Увеличьте ΔX или ΔY');
     let previous=null;
-    for(let j=0;j<=N;j++){
-     const yy=patch.v0+(patch.v1-patch.v0)*j/N,row=[];
-     for(let k=0;k<=N;k++){
-      const xx=patch.u0+(patch.u1-patch.u0)*k/N;
+    for(let j=0;j<=yAxis.count;j++){
+     const yy=yAxis.at(j),row=[];
+     for(let k=0;k<=xAxis.count;k++){
+      const xx=xAxis.at(k);
       const roots=patch.eval(xx,yy).filter(visible),pair=roots.map(p=>{
        if(Number.isFinite(p[0]+p[1]+p[2]))candidates.push(p);
-       const q=affine(A,s.t,p);return [display(p,s),display(q,s)];
+       const q=affine(A,s.t,p),pair=[display(p,s),display(q,s)];
+       if(pointsOnly)for(let u=0;u<2;u++)if(visible(pair[u]))dots[u].push(...pair[u]);
+       return pair;
       });
       row.push(pair);
-      if(previous&&k>0){
+      if(!pointsOnly&&previous&&k>0){
        const aa=previous[k-1],bb=previous[k],cc=row[k-1],dd=pair;
        if(aa.length===bb.length&&bb.length===cc.length&&cc.length===dd.length){
         for(let branch=0;branch<dd.length;branch++)for(let u=0;u<2;u++){
@@ -423,7 +476,10 @@ export class SurfaceRenderer {
     // union of all curves from earlier times.
     for(const slab of intersectionSlabs(snapshot,20))for(const [a,b] of slab.segments){
      candidates.push(a.map((v,j)=>(v+b[j])/2));
-     for(let k=0;k<2;k++)this.pushLine(curves[k],display(k===0?a:affine(A,s.t,a),s),display(k===0?b:affine(A,s.t,b),s));
+     for(let k=0;k<2;k++){
+      const pa=display(k===0?a:affine(A,s.t,a),s),pb=display(k===0?b:affine(A,s.t,b),s);
+      this.pushLine(pointsOnly?dots[k]:curves[k],pa,pb);
+     }
     }
    }else if(count===3){
     const pts=solveIsolatedPoints(snapshot);candidates.push(...pts);
@@ -433,14 +489,16 @@ export class SurfaceRenderer {
    // Keep its normalized position across t steps; append the transformed
    // pair to separate red tracks, once per completed mathematical state.
    const selected=this.trackPoint(candidates,track);
-   this.drawTrack(selected,s,A,track);
+   if(!pointsOnly)this.drawTrack(selected,s,A,track);
    for(let k=0;k<2;k++){
     const layer=this.layers[k];
     this.fill(meshes[k],layer,'surfaces');this.fill(curves[k],layer,'characteristic');
     layer.group.children[3].material.color.setHex(k===0?0x1269ad:0x237e35);
-    this.fill(marks[k],layer,'markGeom');layer.view.render();
+    this.fill(marks[k],layer,pointsOnly?'dots':'markGeom');
+    if(count!==3)this.fill(dots[k],layer,'dots');
+    layer.view.render();
    }
-   this.onProgress?.({done:i+1,expected:total,vertices:meshes[0].length/3+curves[0].length/3+marks[0].length/3,finished:i===total-1,time});
+   this.onProgress?.({done:i+1,expected:total,vertices:(meshes[0].length+curves[0].length+marks[0].length+dots[0].length)/3,finished:i===total-1,time});
    if(this.cameraStep)await this.cameraStep({index:i,total,time});
    else if(delay>0)await sleep(delay);else await nextFrame();
   }
@@ -452,7 +510,7 @@ export class SurfaceRenderer {
   if(stamp!==this.generation)return;
   for(let i=0;i<2;i++){
    const pp=roots.map(p=>display(i===0?p:affine(A,s.t,p),s)).filter(visible);
-   this.fill(pp.flat(),this.layers[i],'markGeom');
+   this.fill(pp.flat(),this.layers[i],s.displayMode==='points'?'dots':'markGeom');
    this.layers[i].view.render();
   }
   this.onProgress?.(roots.length?
@@ -463,12 +521,11 @@ export class SurfaceRenderer {
  // The slabs progress from low to high Z. Within a slab, cells are scanned X-first, Y-next.
  async drawIntersection(stamp,s,A){
   const arrays=[[],[]];let done=0,total=1,vertices=0,chosen=false;
-  const available=Math.max(12,Math.min(72,s.stepMode==='auto'?40:
-    Math.ceil(Math.max((s.bounds.xmax-s.bounds.xmin)/s.dx,(s.bounds.ymax-s.bounds.ymin)/s.dy))));
-  for(const slab of intersectionSlabs(s,available)){
+  for(const slab of intersectionSlabs(s)){
+   while(stamp===this.generation&&this.pauseGate)await this.pauseGate;
    if(stamp!==this.generation)return;
    for(const [a,b] of slab.segments){
-    if(!chosen){
+    if(!chosen&&s.displayMode!=='points'){
      const pt=a.map((v,i)=>(v+b[i])/2),transformed=affine(A,s.t,pt);
      for(let idx=0;idx<2;idx++)this.fill(idx===0?display(pt,s):display(transformed,s),this.layers[idx],'markGeom');
      chosen=true;
@@ -480,7 +537,7 @@ export class SurfaceRenderer {
    }
    done=slab.done;total=slab.total;
    for(let i=0;i<2;i++){
-    this.fill(arrays[i],this.layers[i],'characteristic');
+    this.fill(arrays[i],this.layers[i],s.displayMode==='points'?'dots':'characteristic');
     this.layers[i].group.children[3].material.color.setHex(i===0?0x125b99:0x1b7a39);
     this.layers[i].view.render();
    }

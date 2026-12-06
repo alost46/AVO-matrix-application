@@ -1,8 +1,8 @@
 /* AVO affine surfaces 01m: mathematics, surface sampling and safe expression parser.
    No core code is modified. All coordinates are transformed BEFORE display scales. */
 export const I=[[1,0,0],[0,1,0],[0,0,1]];
-export const initialInputs={matrices:{A:I},t:[0,0,0],shape:'sphere',expr:'sin(x)*cos(y)',implicit:'x^2+y^2+z^2-1',
- bounds:{xmin:-2,xmax:2,ymin:-2,ymax:2,zmin:-2,zmax:2},stepMode:'auto',dx:0.16,dy:0.16,delay:0,
+export const initialInputs={matrices:{A:I},t:[0,0,0],shape:'sphere',displayMode:'surface',expr:'sin(x)*cos(y)',implicit:'x^2+y^2+z^2-1',
+ bounds:{xmin:-2,xmax:2,ymin:-2,ymax:2,zmin:-2,zmax:2},stepMode:'auto',dx:0.16,dy:0.16,dz:0.16,delay:0,
  scaleX:'linear',scaleY:'linear',scaleZ:'linear',gridMode:'auto',gridX:3,gridY:3,gridZ:3,timeMode:'coordinates',timeEquations:'x=cos(t); y=sin(t); z=t/3',dynamicEquations:'x^2+y^2+z^2=1+t/10',timeMin:0,timeMax:6.283185307179586,timeStep:0.1,a:1.5,b:1.1,c:1.8,minor:0.4,selectedU:0.25,selectedV:0.4,selectedActive:false,selectedPoint:[0,0,0]};
 const fns={sin:Math.sin,cos:Math.cos,tan:Math.tan,asin:Math.asin,acos:Math.acos,atan:Math.atan,sqrt:Math.sqrt,abs:Math.abs,exp:Math.exp,log:Math.log,ln:Math.log,log10:Math.log10,floor:Math.floor,ceil:Math.ceil,round:Math.round,sinh:Math.sinh,cosh:Math.cosh,tanh:Math.tanh,sign:Math.sign,min:Math.min,max:Math.max,pow:Math.pow,atan2:Math.atan2};
 /* Pratt parser. No eval/new Function, no property access and no arbitrary JS. */
@@ -180,8 +180,12 @@ export function solveIsolatedPoints(s){
  // Seven samples on each axis, plus a centered start point.
  // This is a bounded approximation, not a proof that all roots were found.
  const roots=[];
- for(let ix=0;ix<=6;ix++)for(let iy=0;iy<=6;iy++)for(let iz=0;iz<=6;iz++){
-  const seed=[ix,iy,iz].map((v,j)=>lo[j]+(hi[j]-lo[j])*v/6),pt=newton(seed);
+ const steps=s.stepMode==='manual'?[s.dx,s.dy,s.dz??initialInputs.dz]:[];
+ const [xAxis,yAxis,zAxis]=lo.map((v,i)=>samplingAxis(v,hi[i],6,steps[i]));
+ if((xAxis.count+1)*(yAxis.count+1)*(zAxis.count+1)>20000)
+  throw Error('Too many starting points; increase ΔX, ΔY or ΔZ / Увеличьте шаг поиска точек');
+ for(let ix=0;ix<=xAxis.count;ix++)for(let iy=0;iy<=yAxis.count;iy++)for(let iz=0;iz<=zAxis.count;iz++){
+  const seed=[xAxis.at(ix),yAxis.at(iy),zAxis.at(iz)],pt=newton(seed);
   if(!pt)continue;
   if(roots.some(q=>Math.hypot(...pt.map((v,k)=>v-q[k]))<1e-3))continue;
   roots.push(pt);if(roots.length>=64)return roots;
@@ -197,12 +201,16 @@ export function *intersectionSlabs(s,N=40){
  const [f,g]=compileImplicitSystem(s.implicit);
  if(!g)throw Error('Two equations are needed / Нужны два уравнения');
  const b=s.bounds,lo=[b.xmin,b.ymin,b.zmin],hi=[b.xmax,b.ymax,b.zmax],
- step=lo.map((v,i)=>(hi[i]-v)/N),L=N+1;
- const at=(i,j)=>j*L+i;
+ axes=lo.map((v,i)=>samplingAxis(v,hi[i],N,s.stepMode==='manual'?([s.dx,s.dy,s.dz??initialInputs.dz][i]):undefined)),
+ [xAxis,yAxis,zAxis]=axes;
+ const [nx,ny,nz]=axes.map(axis=>axis.count);
+ if(nx*ny*nz>72**3)throw Error('Grid too dense; increase ΔX, ΔY or ΔZ / Сетка слишком плотная: увеличьте шаг');
+ const width=nx+1;
+ const at=(i,j)=>j*width+i;
  const evalSlice=k=>{
-  const vals=new Float64Array(L*L*2),z=lo[2]+k*step[2];
-  for(let j=0;j<=N;j++)for(let i=0;i<=N;i++){
-   const x=lo[0]+i*step[0],y=lo[1]+j*step[1],ind=2*at(i,j);
+  const vals=new Float64Array(width*(ny+1)*2),z=zAxis.at(k);
+  for(let j=0;j<=ny;j++)for(let i=0;i<=nx;i++){
+   const x=xAxis.at(i),y=yAxis.at(j),ind=2*at(i,j);
    vals[ind]=f(x,y,z);vals[ind+1]=g(x,y,z);
   }
   return vals;
@@ -225,15 +233,15 @@ export function *intersectionSlabs(s,N=40){
   if(hits.length===2&&hits[0].every(Number.isFinite)&&hits[1].every(Number.isFinite))segments.push(hits);
  };
  let below=evalSlice(0);
- for(let k=0;k<N;k++){
+ for(let k=0;k<nz;k++){
   const above=evalSlice(k+1);
-  for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+  for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
    const positions=[],first=[],second=[];
    for(let n=0;n<8;n++){
     const ii=i+(n===1||n===2||n===5||n===6?1:0),
           jj=j+(n===2||n===3||n===6||n===7?1:0),
           kk=(n>=4?1:0), slice=kk?above:below,ind=2*at(ii,jj);
-    positions.push([lo[0]+ii*step[0],lo[1]+jj*step[1],lo[2]+(k+kk)*step[2]]);
+    positions.push([xAxis.at(ii),yAxis.at(jj),zAxis.at(k+kk)]);
     first.push(safe(slice[ind]));second.push(safe(slice[ind+1]));
    }
    if(!first.every(Number.isFinite)||!second.every(Number.isFinite))continue;
@@ -251,9 +259,20 @@ export function *intersectionSlabs(s,N=40){
     }
    }
   }
-  yield {segments:segments.splice(0,segments.length),done:k+1,total:N};
+  yield {segments:segments.splice(0,segments.length),done:k+1,total:nz};
   below=above;
  }
+}
+// A manual grid uses the requested spacing, with a shorter last cell at the boundary.
+export function samplingAxis(lo,hi,count,step){
+ if(step!==undefined){
+  if(!Number.isFinite(step)||step<=0)throw Error('Invalid sampling step / Неверный шаг построения');
+  const intervals=(hi-lo)/step;
+  count=Math.max(1,Math.ceil(intervals-Number.EPSILON*intervals*4));
+ }
+ if(!Number.isFinite(count)||count>360)
+  throw Error('Too many samples on one axis; increase the step / Увеличьте шаг построения');
+ return {count,at(i){return i===count?hi:lo+i*(step??((hi-lo)/count));}};
 }
 export function setupSurface(s){
  if(s.shape==='time')return [];
@@ -264,11 +283,12 @@ export function setupSurface(s){
  if(s.shape==='implicit'){
   const formulas=compileImplicitSystem(s.implicit);
   if(formulas.length>=2)return []; // Curves or isolated points are drawn by the dedicated renderer.
-  const fn=formulas[0],nz=70,zlo=s.bounds.zmin,zhi=s.bounds.zmax;
+  const fn=formulas[0],zlo=s.bounds.zmin,zhi=s.bounds.zmax;
+  const zAxis=samplingAxis(zlo,zhi,70,s.stepMode==='manual'?(s.dz??initialInputs.dz):undefined);
   return [{name:'implicit',u0:s.bounds.xmin,u1:s.bounds.xmax,v0:s.bounds.ymin,v1:s.bounds.ymax,eval:(x,y)=>{
    const found=[];let prev=fn(x,y,zlo),zprev=zlo;
-   for(let k=1;k<=nz;k++){
-    const z=zlo+(zhi-zlo)*k/nz,cur=fn(x,y,z);
+   for(let k=1;k<=zAxis.count;k++){
+    const z=zAxis.at(k),cur=fn(x,y,z);
     if(Number.isFinite(prev)&&Number.isFinite(cur)){
      if(prev===0)found.push(zprev);
      if(cur===0)found.push(z);
@@ -383,7 +403,7 @@ export function picturesForLayout(){return [
  {id:'transform',titleKey:'transformTitle',descriptionKey:'transformDescr',matrixId:'A',editable:true},
  {id:'output',titleKey:'outputTitle',descriptionKey:'outputDescr',editable:false}];}
 export const MSG={
- ru:{testNote:'',appTitle:'AVO · Аффинные преобразования поверхностей · 01u',lead:'Поверхность S → матрица A и смещение T → образ AS+T. Управление построением находится над картинками.',inputTitle:'Исходная поверхность S',transformTitle:'Матрица A и вектор T',outputTitle:'Результат AS+T',inputDescr:'Выберите поверхность и шаг сетки. Выберите точку щелчком по видимой поверхности; её образ появится справа.',transformDescr:'Редактируйте столбцы A числами или маркерами; перемещайте кружок с крестиком ⊗ на конце вектора T. Его начало остаётся в (0,0,0).',outputDescr:'Показан образ выбранной точки по формуле Ap+T. Скрытые поверхностью точки не просвечивают.',helpTitle:'Аффинные преобразования поверхностей',helpMath:'Новый режим «Параметр t»: x(t), y(t), z(t) задают пространственную траекторию; F(x,y,z,t)=0 описывает изменяющееся во времени геометрическое множество. Диапазон и шаг t задаются рядом с формулами. Параметр t независим от вектора смещения T. Координаты T вводятся напрямую. Одно неявное уравнение строит поверхность; два уравнения через ; или новую строку строят линию пересечения; три уравнения могут задавать отдельные точки. Например: x^2+y^2=1; z=0. Каждая точка p поверхности преобразуется в Ap+T. Для z=f(x,y) и F(x,y,z)=0: при фиксированном Y X растёт слева направо, затем Y увеличивается. Для неявного уравнения показываются все найденные корни Z в заданном диапазоне. Шаги DX и DY влияют на детализацию. Задержка 0 означает максимальную скорость. Логарифмический масштаб применяется только к показу, не к исходной математике. Обычный логарифм скрывает неположительные координаты; симметричный логарифм позволяет показывать и ноль, и отрицательные значения.'},
- en:{testNote:'',appTitle:'AVO · Affine Surface Transformations · 01u',lead:'Surface S → matrix A and translation T → image AS+T. Construction controls are above the panels.',inputTitle:'Original surface S',transformTitle:'Matrix A and vector T',outputTitle:'Result AS+T',inputDescr:'Click or tap the visible surface to select a red point. The transformed image of the same point is shown on the right.',transformDescr:'Edit columns of A with numbers or markers; drag the circled cross ⊗ at the tip of T. The tail stays at (0,0,0).',outputDescr:'The image of the selected source point follows Ap+T. Hidden points are occluded by the surface.',helpTitle:'Affine surface transformations',helpMath:'Parameter t mode: x(t),y(t),z(t) traces a path, while F(x,y,z,t)=0 describes a time-dependent geometric set. The scalar parameter t is independent of the translation vector. One equation draws a surface; two equations draw an intersection curve; three equations can define isolated points. Separate equations with ; or a new line. For example: x^2+y^2=1; z=0. Each point p is transformed to Ap+T. For z=f(x,y) and F(x,y,z)=0, scan X at fixed Y, then advance Y. For implicit equations, find all Z roots in the chosen range. DX and DY determine mesh density. Delay 0 means full speed. Nonlinear axis scales change only the display, never the affine calculation. Standard log hides nonpositive coordinates; signed log includes zero and negatives.'},
- he:{testNote:'',appTitle:'AVO · טרנספורמציות אפיניות של משטחים · 01u',lead:'משטח S ← מטריצה A והזזה T ← התמונה AS+T. כלי הבנייה מעל האיורים.',inputTitle:'המשטח המקורי S',transformTitle:'מטריצה A ווקטור הזזה T',outputTitle:'התוצאה AS+T',inputDescr:'בחרו נקודה בלחיצה על הצד הגלוי של המשטח; תמונת הנקודה תוצג בצד ימין.',transformDescr:'ערכו את עמודות A במספרים או בסמנים; גררו את סימן ⊗ שבקצה הווקטור T. תחילת הווקטור נשארת ב־(0,0,0).',outputDescr:'תמונת הנקודה הנבחרת מחושבת לפי Ap+T; נקודה מוסתרת אינה נראית דרך המשטח.',helpTitle:'טרנספורמציות אפיניות של משטחים',helpMath:'מצב הפרמטר t מציג עקומה של x(t),y(t),z(t) או משטח לפי F(x,y,z,t)=0. הפרמטר t אינו וקטור ההזזה T. קואורדינטות T נקבעות ישירות. משוואה אחת מגדירה משטח, שתי משוואות מגדירות עקומת חיתוך, ושלוש משוואות יכולות להגדיר נקודה בודדת. כל נקודה p עוברת אל Ap+T. עבור z=f(x,y) או F(x,y,z)=0 סורקים X עבור Y קבוע, ומתקדמים ל-Y הבא. עבור משוואה סתומה מוצאים את כל שורשי Z בטווח. המרווחים DX,DY קובעים את צפיפות הרשת. השהיה 0 פירושה מהירות מרבית. קנה מידה לוגריתמי משנה רק את התצוגה ולא את החישוב.'}
+ ru:{testNote:'',appTitle:'AVO · Аффинные преобразования поверхностей · 02a',lead:'Поверхность S → матрица A и смещение T → образ AS+T. Управление построением находится над картинками.',inputTitle:'Исходная поверхность S',transformTitle:'Матрица A и вектор T',outputTitle:'Результат AS+T',inputDescr:'Выберите поверхность и шаг сетки. Выберите точку щелчком по видимой поверхности; её образ появится справа.',transformDescr:'Редактируйте столбцы A числами или маркерами; перемещайте кружок с крестиком ⊗ на конце вектора T. Его начало остаётся в (0,0,0).',outputDescr:'Показан образ выбранной точки по формуле Ap+T. Скрытые поверхностью точки не просвечивают.',helpTitle:'Аффинные преобразования поверхностей',helpMath:'Новый режим «Параметр t»: x(t), y(t), z(t) задают пространственную траекторию; F(x,y,z,t)=0 описывает изменяющееся во времени геометрическое множество. Диапазон и шаг t задаются рядом с формулами. Параметр t независим от вектора смещения T. Координаты T вводятся напрямую. Одно неявное уравнение строит поверхность; два уравнения через ; или новую строку строят линию пересечения; три уравнения могут задавать отдельные точки. Например: x^2+y^2=1; z=0. Каждая точка p поверхности преобразуется в Ap+T. Для z=f(x,y) и F(x,y,z)=0: при фиксированном Y X растёт слева направо, затем Y увеличивается. Для неявного уравнения показываются все найденные корни Z в заданном диапазоне. Шаги DX и DY влияют на детализацию. Задержка 0 означает максимальную скорость. Логарифмический масштаб применяется только к показу, не к исходной математике. Обычный логарифм скрывает неположительные координаты; симметричный логарифм позволяет показывать и ноль, и отрицательные значения.'},
+ en:{testNote:'',appTitle:'AVO · Affine Surface Transformations · 02a',lead:'Surface S → matrix A and translation T → image AS+T. Construction controls are above the panels.',inputTitle:'Original surface S',transformTitle:'Matrix A and vector T',outputTitle:'Result AS+T',inputDescr:'Click or tap the visible surface to select a red point. The transformed image of the same point is shown on the right.',transformDescr:'Edit columns of A with numbers or markers; drag the circled cross ⊗ at the tip of T. The tail stays at (0,0,0).',outputDescr:'The image of the selected source point follows Ap+T. Hidden points are occluded by the surface.',helpTitle:'Affine surface transformations',helpMath:'Parameter t mode: x(t),y(t),z(t) traces a path, while F(x,y,z,t)=0 describes a time-dependent geometric set. The scalar parameter t is independent of the translation vector. One equation draws a surface; two equations draw an intersection curve; three equations can define isolated points. Separate equations with ; or a new line. For example: x^2+y^2=1; z=0. Each point p is transformed to Ap+T. For z=f(x,y) and F(x,y,z)=0, scan X at fixed Y, then advance Y. For implicit equations, find all Z roots in the chosen range. DX and DY determine mesh density. Delay 0 means full speed. Nonlinear axis scales change only the display, never the affine calculation. Standard log hides nonpositive coordinates; signed log includes zero and negatives.'},
+ he:{testNote:'',appTitle:'AVO · טרנספורמציות אפיניות של משטחים · 02a',lead:'משטח S ← מטריצה A והזזה T ← התמונה AS+T. כלי הבנייה מעל האיורים.',inputTitle:'המשטח המקורי S',transformTitle:'מטריצה A ווקטור הזזה T',outputTitle:'התוצאה AS+T',inputDescr:'בחרו נקודה בלחיצה על הצד הגלוי של המשטח; תמונת הנקודה תוצג בצד ימין.',transformDescr:'ערכו את עמודות A במספרים או בסמנים; גררו את סימן ⊗ שבקצה הווקטור T. תחילת הווקטור נשארת ב־(0,0,0).',outputDescr:'תמונת הנקודה הנבחרת מחושבת לפי Ap+T; נקודה מוסתרת אינה נראית דרך המשטח.',helpTitle:'טרנספורמציות אפיניות של משטחים',helpMath:'מצב הפרמטר t מציג עקומה של x(t),y(t),z(t) או משטח לפי F(x,y,z,t)=0. הפרמטר t אינו וקטור ההזזה T. קואורדינטות T נקבעות ישירות. משוואה אחת מגדירה משטח, שתי משוואות מגדירות עקומת חיתוך, ושלוש משוואות יכולות להגדיר נקודה בודדת. כל נקודה p עוברת אל Ap+T. עבור z=f(x,y) או F(x,y,z)=0 סורקים X עבור Y קבוע, ומתקדמים ל-Y הבא. עבור משוואה סתומה מוצאים את כל שורשי Z בטווח. המרווחים DX,DY קובעים את צפיפות הרשת. השהיה 0 פירושה מהירות מרבית. קנה מידה לוגריתמי משנה רק את התצוגה ולא את החישוב.'}
 };
